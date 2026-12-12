@@ -1,0 +1,12 @@
+# Converter output
+out/
+mjcf_out/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# macOS
+.DS_Store
