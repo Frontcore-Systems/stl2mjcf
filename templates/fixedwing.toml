@@ -1,0 +1,56 @@
+# Vehicle spec for stl_to_mjcf.py: a fixed wing.
+# Positions are in the units and the frame of the STL files (what you read in CAD).
+# Directions are in the CAD frame too. Rotor constants are SI.
+
+[vehicle]
+type = "fixedwing"       # root body "fixedwing", as inference-suite/viewer/plane.py expects
+units = "mm"
+up = "z"
+origin = "com"
+mass = 0.68
+
+[parts]
+# prop = 0.0465
+
+[rotor_model]            # thrust law of viewer/prop_model.py
+k_thrust = 1.28e-5
+k_torque = 2.33e-7
+tau = 0.06
+omega_idle = 46
+omega_max = 838
+diameter = 0.254
+zero_thrust_j = 0.85     # advance ratio where the thrust ends
+
+[[rotor]]
+pos = [-320, 0, 3]
+axis = [1, 0, 0]         # pusher: thrust points forward
+spin = "ccw"
+# parts = ["prop"]
+
+[servo]
+throw = 0.436332         # rad at full stick
+range = 35               # hinge limit in degrees
+frequency = 12           # Hz, servo bandwidth
+
+# One [[surface]] per moving surface. The hinge is a line: two points, or pivot + axis.
+# A positive angle turns the surface by the right-hand rule about the axis.
+[[surface]]
+name = "aileron_left"
+parts = ["aileron_L"]
+hinge = [[-30, 20, 15], [-30, 200, 15]]
+servo_index = 3          # Betaflight servo number
+
+[[surface]]
+name = "aileron_right"
+parts = ["aileron_R"]
+pivot = [-30, -20, 15]
+axis = [0, -1, 0]
+servo_index = 4
+
+[imu]
+pos = [190, 0, -6]
+
+[[camera]]
+name = "fpv"
+pos = [418, 0, -3]
+look = [1, 0, 0]

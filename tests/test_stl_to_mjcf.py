@@ -122,3 +122,126 @@ def test_y_up_rotation(tmp_path):
 def test_unit_guess():
     assert s.guess_units(250.0) == "mm"
     assert s.guess_units(0.25) == "m"
+
+
+# --------------------------------------------------------------------------- vehicle spec
+
+QUAD_SPEC = """
+[vehicle]
+type = "quadcopter"
+units = "mm"
+mass = 0.4
+collision = "box"
+
+[rotor_model]
+diameter = 0.1
+prop_mass = 0.005
+
+[[rotor]]
+pos = [-80, -80, 10]
+spin = "cw"
+[[rotor]]
+pos = [80, -80, 10]
+spin = "ccw"
+[[rotor]]
+pos = [-80, 80, 10]
+spin = "ccw"
+[[rotor]]
+pos = [80, 80, 10]
+spin = "cw"
+
+[imu]
+pos = [0, 0, 5]
+
+[[camera]]
+name = "fpv"
+pos = [60, 0, 0]
+uptilt = 30
+"""
+
+
+def quad_inputs(tmp_path, spec_text=QUAD_SPEC):
+    stl = tmp_path / "hub.stl"
+    s.write_stl(stl, box_verts(120, 120, 20, (-60, -60, -10)), CUBE_FACES)
+    spec = tmp_path / "quad.toml"
+    spec.write_text(spec_text)
+    return stl, spec
+
+
+def test_quad_spec_matches_inference_suite_names(tmp_path):
+    stl, spec = quad_inputs(tmp_path)
+    out, m = run(tmp_path, stl, "--spec", spec)
+    assert m.body("quadcopter").id > 0
+    assert m.body_subtreemass[1] == pytest.approx(0.4 + 4 * 0.005)  # props come on top of the frame mass
+    for n in range(1, 5):
+        m.actuator(f"motor_{n}"), m.actuator(f"thrust_{n}"), m.joint(f"propeller_{n}_spin"), m.site(f"rotor_{n}")
+    assert list(np.sign(m.actuator_gear[[m.actuator(f"motor_{n}").id for n in range(1, 5)], 0])) == [-1, 1, 1, -1]
+    m.site("imu"), m.camera("fpv"), m.sensor("imu_gyro")
+    numeric = lambda name: m.numeric_data[m.numeric_adr[m.numeric(name).id]]  # noqa: E731
+    assert numeric("rotor_k_thrust") == pytest.approx(1.563e-6)
+    # Velocity servo gain = rotor inertia / tau gives the lag of the rotor model.
+    assert m.actuator_gainprm[m.actuator("motor_1").id, 0] == pytest.approx(numeric("rotor_inertia") / 0.033)
+
+
+def test_quad_hovers_with_balanced_thrust(tmp_path, capsys):
+    stl, spec = quad_inputs(tmp_path)
+    run(tmp_path, stl, "--spec", spec)
+    line = [x for x in capsys.readouterr().out.splitlines() if "hover test" in x][0]
+    assert line.endswith("(ok)")
+
+
+def test_wrong_spins_fail_the_hover_test(tmp_path, capsys):
+    stl, spec = quad_inputs(tmp_path, QUAD_SPEC.replace('spin = "ccw"', 'spin = "cw"'))
+    run(tmp_path, stl, "--spec", spec)
+    assert "no thrust split holds the vehicle level" in capsys.readouterr().out
+
+
+def test_rotor_on_a_part_and_point_mass(tmp_path):
+    d = tmp_path / "parts"
+    d.mkdir()
+    s.write_stl(d / "plate.stl", box_verts(200, 200, 4, (-100, -100, 0)), CUBE_FACES)
+    s.write_stl(d / "mount.stl", box_verts(20, 20, 6, (70, -10, 4)), CUBE_FACES)
+    spec = tmp_path / "v.toml"
+    spec.write_text('[vehicle]\nunits = "mm"\norigin = "cad"\n'
+                    '[[rotor]]\npos = "mount"\noffset = 15\nspin = "ccw"\n'
+                    '[[point_mass]]\nname = "battery"\npos = [0, 0, 30]\nmass = 0.2\nsize = [60, 30, 20]\n')
+    _, m = run(tmp_path, d, "--spec", spec)
+    assert m.site("rotor_1").pos == pytest.approx([0.08, 0, 0.025])  # top of the mount (10 mm) + 15 mm
+    assert m.body_subtreemass[1] > 0.2
+
+
+def test_fixedwing_surfaces_follow_their_servo(tmp_path, capsys):
+    d = tmp_path / "parts"
+    d.mkdir()
+    s.write_stl(d / "fuselage.stl", box_verts(400, 40, 40, (-200, -20, -20)), CUBE_FACES)
+    s.write_stl(d / "flap.stl", box_verts(30, 150, 4, (-60, 30, -2)), CUBE_FACES)
+    spec = tmp_path / "fw.toml"
+    spec.write_text('[vehicle]\ntype = "fixedwing"\nunits = "mm"\nmass = 0.5\n'
+                    '[[rotor]]\npos = [-200, 0, 0]\naxis = [1, 0, 0]\nspin = "ccw"\n'
+                    '[[surface]]\nname = "flap"\nparts = ["flap"]\nhinge = [[-30, 30, 0], [-30, 180, 0]]\nservo_index = 3\n')
+    _, m = run(tmp_path, d, "--spec", spec)
+    assert m.body("fixedwing").id > 0 and m.joint("flap").axis == pytest.approx([0, 1, 0])
+    tid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_TEXT, "surfaces")
+    adr = m.text_adr[tid]
+    assert bytes(m.text_data[adr:adr + m.text_size[tid] - 1]).decode() == "flap"
+    assert "servos at full throw" in capsys.readouterr().out
+
+
+def test_spec_errors(tmp_path):
+    stl, spec = quad_inputs(tmp_path, QUAD_SPEC + "\n[imu2]\n")
+    with pytest.raises(SystemExit, match="unknown section"):
+        run(tmp_path, stl, "--spec", spec)
+    stl, spec = quad_inputs(tmp_path, QUAD_SPEC.replace("prop_mass", "prop_mas"))
+    with pytest.raises(SystemExit, match="unknown keys"):
+        run(tmp_path, stl, "--spec", spec)
+    stl, spec = quad_inputs(tmp_path, QUAD_SPEC + '\n[[surface]]\nname = "x"\nparts = ["nope"]\npivot = [0,0,0]\naxis = [0,1,0]\n')
+    with pytest.raises(SystemExit, match="not an input"):
+        run(tmp_path, stl, "--spec", spec)
+
+
+@pytest.mark.parametrize("kind", ["quadcopter", "fixedwing"])
+def test_templates_parse(tmp_path, kind):
+    path = tmp_path / f"{kind}.toml"
+    s.convert(s.parse_args(["--init-spec", kind, "-o", str(path)]))
+    spec = s.load_spec(str(path))
+    assert spec["vehicle"]["type"] == kind

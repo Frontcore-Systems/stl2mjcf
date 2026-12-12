@@ -16,249 +16,40 @@ Collision
   box    one oriented box per part, the cheapest and most stable contact
   none   visual only
 
+Vehicle spec (--spec vehicle.toml, template: --init-spec quadcopter|fixedwing)
+  Adds what an STL cannot say: rotors (spinning props with motor_N / thrust_N
+  actuators), hinged control surfaces with servos, point masses without a mesh,
+  the IMU site and cameras. Names follow inference-suite, so viewer/rotor_model.py,
+  viewer/prop_model.py and viewer/plane_actuators.py can drive the result.
+
 Only numpy and mujoco are required. Run with -h for all options.
+
+Files
+  stl_to_mjcf.py  command line and the conversion steps (this file)
+  mesh.py         STL reading and writing, mesh repair, mass properties
+  spec.py         vehicle spec: schema, loading, defaults
+  mjcf.py         XML writing
+  checks.py       MuJoCo load, drop, servo and hover checks
 """
 
 from __future__ import annotations
 
 import argparse
 import re
-import struct
-import sys
-from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
-UNIT_SCALE = {"m": 1.0, "cm": 0.01, "mm": 0.001, "in": 0.0254}
-PALETTE = [
-    (0.80, 0.80, 0.78), (0.95, 0.45, 0.12), (0.20, 0.45, 0.80), (0.30, 0.65, 0.35),
-    (0.75, 0.30, 0.55), (0.85, 0.75, 0.25), (0.35, 0.70, 0.75), (0.55, 0.40, 0.30),
-]
+from checks import check, check_vehicle, log, warn
+from mesh import (MassProps, MeshReport, clean, combine, mass_props, read_stl, shift_inertia, unit,  # noqa: F401
+                  write_stl)
+from mjcf import build_xml, fmt
+from spec import (ROTOR_DEFAULTS, SERVO_DEFAULTS, TEMPLATE_DIR, TEMPLATES, UNIT_SCALE, VEHICLE_TYPES,  # noqa: F401
+                  load_spec, resolve)
 
 
-def log(msg: str) -> None:
-    print(msg, flush=True)
-
-
-def warn(msg: str) -> None:
-    print(f"  WARNING: {msg}", flush=True)
-
-
-# --------------------------------------------------------------------------- STL I/O
-
-
-def read_stl(path: Path) -> np.ndarray:
-    """Return triangles as an (n, 3, 3) float64 array. Handles binary and ASCII STL."""
-    data = path.read_bytes()
-    if len(data) >= 84:
-        (count,) = struct.unpack_from("<I", data, 80)
-        if 84 + 50 * count == len(data):
-            rec = np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("attr", "<u2")])
-            tris = np.frombuffer(data, dtype=rec, count=count, offset=84)["v"]
-            return tris.astype(np.float64)
-    text = data.decode("ascii", errors="ignore")
-    if "vertex" not in text:
-        raise ValueError(f"{path}: neither a valid binary STL nor an ASCII STL")
-    num = r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?"
-    verts = re.findall(rf"vertex\s+({num})\s+({num})\s+({num})", text)
-    if len(verts) % 3:
-        raise ValueError(f"{path}: ASCII STL has {len(verts)} vertices, not a multiple of 3")
-    return np.asarray(verts, dtype=np.float64).reshape(-1, 3, 3)
-
-
-def write_stl(path: Path, verts: np.ndarray, faces: np.ndarray) -> None:
-    """Write a binary STL."""
-    tris = verts[faces].astype(np.float32)
-    normals = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
-    lengths = np.linalg.norm(normals, axis=1, keepdims=True)
-    normals = np.divide(normals, lengths, out=np.zeros_like(normals), where=lengths > 0)
-    rec = np.zeros(len(faces), dtype=[("n", "<f4", 3), ("v", "<f4", (3, 3)), ("attr", "<u2")])
-    rec["n"] = normals
-    rec["v"] = tris
-    with open(path, "wb") as f:
-        f.write(b"stl_to_mjcf".ljust(80, b" "))
-        f.write(struct.pack("<I", len(faces)))
-        f.write(rec.tobytes())
-
-
-# --------------------------------------------------------------------------- cleaning
-
-
-@dataclass
-class MeshReport:
-    raw_faces: int = 0
-    degenerate: int = 0
-    duplicate: int = 0
-    boundary_edges: int = 0
-    nonmanifold_edges: int = 0
-    reoriented: int = 0
-    flipped: bool = False
-    components: int = 1
-
-    @property
-    def watertight(self) -> bool:
-        return self.boundary_edges == 0 and self.nonmanifold_edges == 0
-
-
-def weld(tris: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Merge vertices that coincide up to a tolerance relative to the mesh size."""
-    pts = tris.reshape(-1, 3)
-    diag = float(np.linalg.norm(pts.max(0) - pts.min(0))) or 1.0
-    tol = diag * 1e-8
-    keys = np.round(pts / tol).astype(np.int64)
-    _, first, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
-    return pts[first], inverse.reshape(-1, 3)
-
-
-def edge_faces(faces: np.ndarray) -> dict[tuple[int, int], list[int]]:
-    table: dict[tuple[int, int], list[int]] = defaultdict(list)
-    for fi, (a, b, c) in enumerate(faces.tolist()):
-        for u, v in ((a, b), (b, c), (c, a)):
-            table[(u, v) if u < v else (v, u)].append(fi)
-    return table
-
-
-def make_orientation_consistent(faces: np.ndarray, table) -> tuple[np.ndarray, int, int]:
-    """Flood-fill across manifold edges so that neighbours traverse a shared edge in
-    opposite directions. Returns faces, number of faces flipped, number of components."""
-    faces = faces.copy()
-    n = len(faces)
-    neighbours: list[list[int]] = [[] for _ in range(n)]
-    for fs in table.values():
-        if len(fs) == 2:
-            neighbours[fs[0]].append(fs[1])
-            neighbours[fs[1]].append(fs[0])
-
-    def directed(f):
-        a, b, c = faces[f]
-        return {(a, b), (b, c), (c, a)}
-
-    seen = np.zeros(n, dtype=bool)
-    flipped = components = 0
-    for start in range(n):
-        if seen[start]:
-            continue
-        components += 1
-        seen[start] = True
-        queue = deque([start])
-        while queue:
-            f = queue.popleft()
-            df = directed(f)
-            for g in neighbours[f]:
-                if seen[g]:
-                    continue
-                if df & directed(g):  # same directed edge: g runs the wrong way
-                    faces[g] = faces[g][::-1]
-                    flipped += 1
-                seen[g] = True
-                queue.append(g)
-    return faces, flipped, components
-
-
-def clean(tris: np.ndarray) -> tuple[np.ndarray, np.ndarray, MeshReport]:
-    rep = MeshReport(raw_faces=len(tris))
-    verts, faces = weld(tris)
-
-    # Degenerate faces: a repeated vertex after welding. Zero-area slivers with three
-    # distinct vertices stay, since they can be what closes a seam; they add no volume.
-    bad = (faces[:, 0] == faces[:, 1]) | (faces[:, 1] == faces[:, 2]) | (faces[:, 0] == faces[:, 2])
-    rep.degenerate = int(bad.sum())
-    faces = faces[~bad]
-
-    # Duplicate faces (same vertex set, any order).
-    _, keep = np.unique(np.sort(faces, axis=1), axis=0, return_index=True)
-    rep.duplicate = len(faces) - len(keep)
-    faces = faces[np.sort(keep)]
-    if len(faces) == 0:
-        raise ValueError("no faces left after cleaning")
-
-    table = edge_faces(faces)
-    counts = np.fromiter((len(v) for v in table.values()), dtype=np.int64)
-    rep.boundary_edges = int((counts == 1).sum())
-    rep.nonmanifold_edges = int((counts > 2).sum())
-
-    faces, rep.reoriented, rep.components = make_orientation_consistent(faces, table)
-
-    # Outward normals: a closed surface must enclose a positive volume. Fix each
-    # connected component on its own, since parts may be exported inside out separately.
-    if rep.watertight:
-        labels = component_labels(len(faces), table)
-        for comp in np.unique(labels):
-            sel = labels == comp
-            t = verts[faces[sel]]
-            vol = np.einsum("ij,ij->i", t[:, 0], np.cross(t[:, 1], t[:, 2])).sum() / 6.0
-            if vol < 0:
-                faces[sel] = faces[sel][:, ::-1]
-                rep.flipped = True
-
-    used = np.unique(faces)
-    remap = np.full(len(verts), -1, dtype=np.int64)
-    remap[used] = np.arange(len(used))
-    return verts[used], remap[faces], rep
-
-
-def component_labels(n: int, table) -> np.ndarray:
-    parent = np.arange(n)
-
-    def find(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    for fs in table.values():
-        r = find(fs[0])
-        for g in fs[1:]:
-            parent[find(g)] = r
-    return np.array([find(i) for i in range(n)])
-
-
-# --------------------------------------------------------------------------- mass properties
-
-
-@dataclass
-class MassProps:
-    measure: float          # volume (closed) or area * thickness (open), in m^3
-    com: np.ndarray         # centre of mass in the mesh frame
-    unit_inertia: np.ndarray  # inertia about the com for unit density, 3x3
-
-
-def mass_props(verts: np.ndarray, faces: np.ndarray, closed: bool, thickness: float) -> MassProps:
-    t = verts[faces]
-    a, b, c = t[:, 0], t[:, 1], t[:, 2]
-    s = a + b + c
-    outer = lambda x: np.einsum("ni,nj->nij", x, x)  # noqa: E731
-    if closed:
-        # Signed tetrahedra against the origin.
-        w = np.einsum("ij,ij->i", a, np.cross(b, c)) / 6.0
-        measure = w.sum()
-        com = (w[:, None] * s).sum(0) / 4.0 / measure
-        cov = (w[:, None, None] * (outer(a) + outer(b) + outer(c) + outer(s))).sum(0) / 20.0
-    else:
-        # Thin shell: area-weighted triangles times a wall thickness.
-        w = 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1) * thickness
-        measure = w.sum()
-        com = (w[:, None] * s).sum(0) / 3.0 / measure
-        cov = (w[:, None, None] * (outer(a) + outer(b) + outer(c) + outer(s))).sum(0) / 12.0
-    cov = cov - measure * np.outer(com, com)
-    inertia = np.trace(cov) * np.eye(3) - cov
-    return MassProps(float(measure), com, inertia)
-
-
-def combine(parts: list[tuple[float, np.ndarray, np.ndarray]]) -> tuple[float, np.ndarray, np.ndarray]:
-    """Combine (mass, com, inertia about com) tuples with the parallel axis theorem."""
-    total = sum(m for m, _, _ in parts)
-    com = sum(m * c for m, c, _ in parts) / total
-    inertia = np.zeros((3, 3))
-    for m, c, i in parts:
-        d = c - com
-        inertia += i + m * (np.dot(d, d) * np.eye(3) - np.outer(d, d))
-    return total, com, inertia
-
-
-# --------------------------------------------------------------------------- model building
+# --------------------------------------------------------------------------- parts and frames
 
 
 @dataclass
@@ -270,7 +61,66 @@ class Part:
     report: MeshReport
     props: MassProps | None = None
     mass: float = 0.0
+    owner: str = "root"       # "root", "rotor<i>" or "surface<i>"
     collision_meshes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Frame:
+    """Takes spec coordinates (CAD units and axes) into the model frame."""
+    scale: float
+    rot: np.ndarray
+    origin: np.ndarray = field(default_factory=lambda: np.zeros(3))
+
+    def cad(self, p) -> np.ndarray:  # scaled and rotated, before the origin shift
+        return self.rot @ (np.asarray(p, dtype=float) * self.scale)
+
+    def point(self, p) -> np.ndarray:
+        return self.cad(p) - self.origin
+
+    def direction(self, d) -> np.ndarray:
+        return unit(self.rot @ np.asarray(d, dtype=float))
+
+
+@dataclass
+class Rotor:
+    index: int
+    hub: np.ndarray
+    axis: np.ndarray
+    spin: int               # +1 counter-clockwise seen from where the thrust points
+    parts: list[Part]
+    mass: float = 0.0
+    com: np.ndarray = None
+    inertia: np.ndarray = None  # about the com
+    axial_inertia: float = 0.0
+
+
+@dataclass
+class Surface:
+    name: str
+    pivot: np.ndarray
+    axis: np.ndarray
+    parts: list[Part]
+    servo_index: int
+    range_deg: float
+    mass: float = 0.0
+    com: np.ndarray = None
+    inertia: np.ndarray = None
+    hinge_inertia: float = 0.0
+
+
+@dataclass
+class PointMass:
+    name: str
+    pos: np.ndarray
+    mass: float
+    half: np.ndarray
+    rot: np.ndarray
+
+    def inertia(self) -> np.ndarray:
+        a, b, c = 2 * self.half
+        box = self.mass / 12 * np.diag([b * b + c * c, a * a + c * c, a * a + b * b])
+        return self.rot @ box @ self.rot.T
 
 
 def sanitize(name: str, taken: set[str]) -> str:
@@ -314,40 +164,7 @@ def up_rotation(up: str) -> np.ndarray:
     }[up]
 
 
-def fmt(v) -> str:
-    return " ".join(f"{x:.9g}" for x in np.atleast_1d(v))
-
-
-def oriented_box(verts: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Smaller of the axis-aligned box and the box on the principal axes of the
-    vertices: centre, half sizes, quaternion."""
-    mean = verts.mean(0)
-    _, _, vt = np.linalg.svd(verts - mean, full_matrices=False)
-    pca = vt.T
-    if np.linalg.det(pca) < 0:
-        pca[:, 2] *= -1
-    best = None
-    for rot in (np.eye(3), pca):
-        local = verts @ rot
-        lo, hi = local.min(0), local.max(0)
-        vol = float(np.prod(hi - lo))
-        if best is None or vol < best[0] * (1 - 1e-6):
-            best = (vol, rot, lo, hi)
-    _, rot, lo, hi = best
-    centre = rot @ ((lo + hi) / 2)
-    half = np.maximum((hi - lo) / 2, 1e-5)
-    return centre, half, mat_to_quat(rot)
-
-
-def mat_to_quat(r: np.ndarray) -> np.ndarray:
-    import mujoco
-
-    q = np.zeros(4)
-    mujoco.mju_mat2Quat(q, r.flatten())
-    return q
-
-
-def run_coacd(part: Part, threshold: float, mesh_dir: Path, prefix: str) -> list[str]:
+def run_coacd(part: Part, threshold: float, mesh_dir: Path) -> list[str]:
     try:
         import coacd
     except ImportError as e:
@@ -359,145 +176,129 @@ def run_coacd(part: Part, threshold: float, mesh_dir: Path, prefix: str) -> list
         v, f = np.asarray(piece[0], float), np.asarray(piece[1], np.int64)
         if len(f) < 4:
             continue
-        name = f"{prefix}{part.name}_col{i}"
+        name = f"{part.name}_col{i}"
         write_stl(mesh_dir / f"{name}.stl", v, f)
         names.append(name)
     return names
 
 
-def build_xml(model_name, parts, args, mesh_rel, bodies, scene: bool) -> str:
-    L = []
-    L.append('<?xml version="1.0" encoding="utf-8"?>')
-    L.append(f"<!-- Generated by stl_to_mjcf.py from: {', '.join(p.source.name for p in parts)} -->")
-    L.append(f"<!-- Units SI, z up. Mass {sum(p.mass for p in parts):.6g} kg. Collision: {args.collision}. -->")
-    L.append(f'<mujoco model="{model_name}">')
-    L.append(f'  <compiler angle="radian" meshdir="{mesh_rel}" autolimits="true"/>')
-    if scene:
-        L.append('  <option timestep="0.002" integrator="implicitfast"/>')
-        L.append('  <visual><headlight diffuse="0.6 0.6 0.6" ambient="0.3 0.3 0.3"/><global azimuth="135" elevation="-25"/></visual>')
-    L.append("  <default>")
-    L.append(f'    <default class="{model_name}">')
-    L.append('      <default class="visual"><geom type="mesh" contype="0" conaffinity="0" group="2" density="0"/></default>')
-    L.append(f'      <default class="collision"><geom group="3" density="0" friction="{args.friction} 0.005 0.0001" '
-             'rgba="0.9 0.25 0.25 0.35"/></default>')
-    L.append("    </default>")
-    L.append("  </default>")
-    L.append("  <asset>")
-    if scene:
-        L.append('    <texture name="grid" type="2d" builtin="checker" rgb1="0.25 0.27 0.3" rgb2="0.3 0.32 0.36" width="512" height="512"/>')
-        L.append('    <material name="grid" texture="grid" texrepeat="1 1" texuniform="true" reflectance="0.1"/>')
-    for i, p in enumerate(parts):
-        rgb = args.rgba[:3] if args.rgba else PALETTE[i % len(PALETTE)]
-        alpha = args.rgba[3] if args.rgba else 1.0
-        L.append(f'    <material name="{p.name}_mat" rgba="{fmt(rgb)} {alpha:g}" specular="0.3" shininess="0.4"/>')
-    for p in parts:
-        inertia = "" if p.report.watertight else ' inertia="shell"'
-        L.append(f'    <mesh name="{p.name}" file="{p.name}.stl"{inertia}/>')
-        for c in p.collision_meshes:
-            L.append(f'    <mesh name="{c}" file="{c}.stl" maxhullvert="{args.maxhullvert}"/>')
-    L.append("  </asset>")
-    L.append("  <worldbody>")
-    if scene:
-        L.append('    <light pos="0 0 4" dir="0 0 -1" directional="true"/>')
-        L.append('    <geom name="floor" type="plane" size="0 0 0.05" material="grid"/>')
-    for body in bodies:
-        L += body
-    L.append("  </worldbody>")
-    L.append("</mujoco>")
-    return "\n".join(L) + "\n"
-
-
-def geom_lines(p: Part, args, indent: str) -> list[str]:
-    out = [f'{indent}<geom name="{p.name}_visual" class="visual" mesh="{p.name}" material="{p.name}_mat"/>']
-    if args.collision == "hull":
-        out.append(f'{indent}<geom name="{p.name}_collision" class="collision" type="mesh" mesh="{p.name}"/>')
-    elif args.collision == "coacd":
-        for c in p.collision_meshes:
-            out.append(f'{indent}<geom name="{c}" class="collision" type="mesh" mesh="{c}"/>')
-    elif args.collision == "box":
-        centre, half, quat = oriented_box(p.verts)
-        out.append(f'{indent}<geom name="{p.name}_collision" class="collision" type="box" '
-                   f'pos="{fmt(centre)}" size="{fmt(half)}" quat="{fmt(quat)}"/>')
+def parts_by_name(parts: list[Part], names, where: str) -> list[Part]:
+    index = {p.name: p for p in parts}
+    out = []
+    for n in names or []:
+        key = sanitize(n, set())
+        if key not in index:
+            raise SystemExit(f"error: {where} names part {n!r}, which is not an input; parts: {sorted(index)}")
+        out.append(index[key])
     return out
 
 
-def body_lines(name, pos, mass, com, inertia, geoms, args, cls) -> list[str]:
-    ii = inertia
-    full = fmt([ii[0, 0], ii[1, 1], ii[2, 2], ii[0, 1], ii[0, 2], ii[1, 2]])
-    out = [f'    <body name="{name}" pos="{fmt(pos)}" childclass="{cls}">']
-    if args.joint == "free":
-        out.append(f'      <freejoint name="{name}_root"/>')
-    out.append(f'      <inertial pos="{fmt(com)}" mass="{mass:.9g}" fullinertia="{full}"/>')
-    out.append(f'      <site name="{name}_origin" type="sphere" size="0.003" group="4" rgba="1 0.8 0 1"/>')
-    out += geoms
-    out.append("    </body>")
-    return out
+def anchor_point(spec_pos, parts: list[Part], frame: Frame, axis_cad: np.ndarray, where: str) -> np.ndarray:
+    """A spec position in the scaled, rotated CAD frame: a point, or the name of a part,
+    which means the top of its bounding box along the axis."""
+    if isinstance(spec_pos, str):
+        part = parts_by_name(parts, [spec_pos], where)[0]
+        lo, hi = part.verts.min(0), part.verts.max(0)
+        centre = (lo + hi) / 2
+        top = float((part.verts @ axis_cad).max())
+        return centre + axis_cad * (top - centre @ axis_cad)
+    if not (isinstance(spec_pos, list) and len(spec_pos) == 3):
+        raise SystemExit(f"error: {where}: pos must be [x, y, z] or a part name")
+    return frame.cad(spec_pos)
 
 
-# --------------------------------------------------------------------------- main
+def body_mass_props(items: list[tuple[float, np.ndarray, np.ndarray]]):
+    items = [it for it in items if it[0] > 0]
+    if not items:
+        return 0.0, np.zeros(3), np.zeros((3, 3))
+    return combine(items)
+
+
+# --------------------------------------------------------------------------- command line
 
 
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("inputs", nargs="+", help="STL files and/or directories of STL files")
+    ap.add_argument("inputs", nargs="*", help="STL files and/or directories of STL files")
     ap.add_argument("-o", "--out", default="mjcf_out", help="output directory (default: mjcf_out)")
-    ap.add_argument("-n", "--name", help="model name (default: the single part or the folder name)")
+    ap.add_argument("-s", "--spec", help="vehicle spec (TOML): rotors, control surfaces, IMU, cameras")
+    ap.add_argument("--init-spec", choices=TEMPLATES, help="write a commented spec template and exit")
+    ap.add_argument("-n", "--name", help="model name (default: from the spec, the part or the folder)")
     ap.add_argument("-r", "--recursive", action="store_true", help="search directories recursively")
     ap.add_argument("--mode", choices=["auto", "assembly", "separate"], default="auto",
                     help="assembly: one body; separate: one body per part (auto: assembly)")
-    ap.add_argument("--units", choices=["auto", *UNIT_SCALE], default="auto", help="units of the STL coordinates")
-    ap.add_argument("--up", choices=["z", "y", "x"], default="z", help="up axis of the CAD frame (rotated onto +z)")
-    ap.add_argument("--origin", choices=["cad", "com", "bottom", "center"], default="com",
-                    help="body origin: CAD origin, centre of mass, bottom centre of the bbox, bbox centre")
-    mass = ap.add_mutually_exclusive_group()
-    mass.add_argument("--mass", type=float, help="total mass in kg, split between parts by volume")
-    mass.add_argument("--density", type=float, default=1240.0, help="kg/m^3 (default 1240, PLA)")
+    ap.add_argument("--units", choices=["auto", *UNIT_SCALE], help="units of the STL coordinates (default auto)")
+    ap.add_argument("--up", choices=["z", "y", "x"], help="up axis of the CAD frame, rotated onto +z (default z)")
+    ap.add_argument("--origin", choices=["cad", "com", "bottom", "center"],
+                    help="body origin: CAD origin, centre of mass (default), bottom centre of the bbox, bbox centre")
+    ap.add_argument("--mass", type=float, help="total mass in kg, split between parts by volume")
+    ap.add_argument("--density", type=float, help="kg/m^3 when no mass is given (default 1240, PLA)")
     ap.add_argument("--part-mass", action="append", default=[], metavar="NAME=KG",
                     help="fix the mass of one part by file stem; repeatable")
-    ap.add_argument("--shell-thickness", type=float, default=0.001,
+    ap.add_argument("--shell-thickness", type=float,
                     help="wall thickness in m for open (non watertight) meshes (default 0.001)")
-    ap.add_argument("--joint", choices=["free", "none"], default="free",
-                    help="free: 6-DOF body (drones, loose objects); none: fixed to the world")
+    ap.add_argument("--joint", choices=["free", "none"],
+                    help="free (default): 6-DOF body (drones, loose objects); none: fixed to the world")
     ap.add_argument("--pos", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"),
-                    help="placement of the model origin in the world (default: on the floor for --scene)")
-    ap.add_argument("--collision", choices=["hull", "coacd", "box", "none"], default="hull")
+                    help="placement of the model origin in the world (default: on the floor for the scene)")
+    ap.add_argument("--collision", choices=["hull", "coacd", "box", "none"], help="collision shapes (default hull)")
     ap.add_argument("--coacd-threshold", type=float, default=0.05, help="CoACD concavity threshold (lower = more pieces)")
     ap.add_argument("--maxhullvert", type=int, default=64, help="vertex limit of each collision hull")
     ap.add_argument("--friction", type=float, default=0.8)
     ap.add_argument("--rgba", type=float, nargs=4, default=None, help="one colour for every part")
     ap.add_argument("--no-scene", action="store_true", help="do not write scene.xml (floor + light)")
-    ap.add_argument("--no-check", action="store_true", help="skip the MuJoCo load and drop test")
-    return ap.parse_args(argv)
+    ap.add_argument("--no-check", action="store_true", help="skip the MuJoCo load, drop and actuator tests")
+    args = ap.parse_args(argv)
+    if args.init_spec:
+        return args
+    if not args.inputs:
+        ap.error("give STL files or directories (or --init-spec)")
+    return args
 
 
-def convert(args) -> Path:
-    files = collect_inputs(args.inputs, args.recursive)
-    out = Path(args.out)
-    mesh_dir = out / "meshes"
-    mesh_dir.mkdir(parents=True, exist_ok=True)
+# --------------------------------------------------------------------------- conversion steps
 
-    mode = args.mode if args.mode != "auto" else "assembly"
+
+def write_template(kind: str, out: str) -> Path:
+    """--init-spec: copy a commented spec template next to the user's files."""
+    path = Path(out if out.endswith(".toml") else f"{kind}.toml")
+    if path.exists():
+        raise SystemExit(f"error: {path} exists; not overwriting it")
+    path.write_text((TEMPLATE_DIR / f"{kind}.toml").read_text())
+    log(f"Wrote {path}: edit it, then run with --spec {path}")
+    return path
+
+
+def model_names(args, spec: dict, files: list[Path]) -> tuple[str, str]:
+    """Name of the model and of its root body."""
+    vtype = spec.get("vehicle", {}).get("type", "generic")
     if args.name:
         model_name = sanitize(args.name, set())
+    elif VEHICLE_TYPES.get(vtype):
+        model_name = VEHICLE_TYPES[vtype]
     elif len(files) == 1:
         model_name = sanitize(files[0].stem, set())
     else:
-        model_name = sanitize(Path(args.inputs[0]).resolve().stem if Path(args.inputs[0]).is_dir() else "assembly", set())
+        first = Path(args.inputs[0])
+        model_name = sanitize(first.resolve().stem if first.is_dir() else "assembly", set())
+    return model_name, VEHICLE_TYPES.get(vtype) or model_name
 
+
+def load_parts(args, files: list[Path]) -> tuple[list[Part], Frame]:
+    """Steps 1 and 2: read every STL, bring it to metres and z up, and repair it."""
     raw = [(f, read_stl(f)) for f in files]
     extent = max(float((t.reshape(-1, 3).max(0) - t.reshape(-1, 3).min(0)).max()) for _, t in raw)
     units = args.units
     if units == "auto":
         units = guess_units(extent)
         log(f"Units: largest extent is {extent:.4g}, assuming {units}. Pass --units to override.")
-    scale = UNIT_SCALE[units]
-    rot = up_rotation(args.up)
+    frame = Frame(UNIT_SCALE[units], up_rotation(args.up))
 
     taken: set[str] = set()
     parts: list[Part] = []
     for f, tris in raw:
         log(f"Part {f.name}: {len(tris)} faces")
-        tris = (tris * scale) @ rot.T
+        tris = (tris * frame.scale) @ frame.rot.T
         verts, faces, rep = clean(tris)
         name = sanitize(f.stem, taken)
         if rep.degenerate or rep.duplicate:
@@ -512,27 +313,84 @@ def convert(args) -> Path:
         if len(faces) > 200_000:
             warn(f"{len(faces)} faces is heavy for rendering; consider decimating in CAD/MeshLab")
         parts.append(Part(name, f, verts, faces, rep))
+    return parts, frame
 
-    # Mass properties per part.
+
+def apply_spec(spec: dict, parts: list[Part], frame: Frame) -> dict:
+    """Step 3: read rotors, surfaces and point masses from the spec, and mark which
+    parts spin with a rotor or swing with a surface."""
+    rotor_model = {**ROTOR_DEFAULTS, **spec.get("rotor_model", {})}
+    servo = {**SERVO_DEFAULTS, **spec.get("servo", {})}
+    rotors: list[Rotor] = []
+    for i, r in enumerate(spec.get("rotor", []), start=1):
+        where = f"rotor {i}"
+        axis_cad = frame.direction(r.get("axis", [0, 0, 1]))
+        if r.get("spin") not in ("cw", "ccw"):
+            raise SystemExit(f"error: {where}: spin must be \"cw\" or \"ccw\"")
+        hub = anchor_point(r.get("pos"), parts, frame, axis_cad, where)
+        offset = r.get("offset", 0)
+        hub = hub + (axis_cad * offset * frame.scale if np.isscalar(offset) else frame.cad(offset))
+        rotors.append(Rotor(i, hub, axis_cad, 1 if r["spin"] == "ccw" else -1,
+                            parts_by_name(parts, r.get("parts"), where)))
+    surfaces: list[Surface] = []
+    for i, s_ in enumerate(spec.get("surface", []), start=1):
+        name = sanitize(s_.get("name", f"surface_{i}"), set())
+        where = f"surface {name}"
+        if "hinge" in s_:
+            p1, p2 = s_["hinge"]
+            pivot, axis = frame.cad(p1), unit(frame.cad(p2) - frame.cad(p1))
+        elif "pivot" in s_ and "axis" in s_:
+            pivot, axis = frame.cad(s_["pivot"]), frame.direction(s_["axis"])
+        else:
+            raise SystemExit(f"error: {where}: give hinge = [p1, p2], or pivot and axis")
+        sparts = parts_by_name(parts, s_.get("parts"), where)
+        if not sparts:
+            raise SystemExit(f"error: {where}: list the parts that move with it")
+        surfaces.append(Surface(name, pivot, axis, sparts, int(s_.get("servo_index", i)),
+                                float(s_.get("range", servo["range"]))))
+    owners: dict[str, str] = {}
+    for tag, group in [(f"rotor{r.index}", r.parts) for r in rotors] + [(f"surface:{s.name}", s.parts) for s in surfaces]:
+        for p in group:
+            if p.name in owners:
+                raise SystemExit(f"error: part {p.name} is listed by both {owners[p.name]} and {tag}")
+            owners[p.name] = tag
+            p.owner = tag
+    point_masses = []
+    for i, pm in enumerate(spec.get("point_mass", []), start=1):
+        if "pos" not in pm or "mass" not in pm:
+            raise SystemExit(f"error: point_mass {i} needs pos and mass")
+        half = np.abs(frame.rot @ (np.asarray(pm.get("size", [0, 0, 0]), float) * frame.scale)) / 2
+        point_masses.append(PointMass(sanitize(pm.get("name", f"mass_{i}"), set()), frame.cad(pm["pos"]),
+                                      float(pm["mass"]), half, np.eye(3)))
+    return dict(type=spec.get("vehicle", {}).get("type", "generic"), rotors=rotors, surfaces=surfaces,
+                point_masses=point_masses, rotor_model=rotor_model, servo=servo,
+                diameter=rotor_model.get("diameter"))
+
+
+def assign_masses(args, spec: dict, parts: list[Part], point_masses: list[PointMass]) -> None:
+    """Step 4: fixed masses first, then the rest of the total by volume, or the density."""
     fixed = {}
     for item in args.part_mass:
         key, _, val = item.partition("=")
         fixed[sanitize(key, set())] = float(val)
+    for key, val in spec.get("parts", {}).items():
+        fixed.setdefault(sanitize(key, set()), float(val))
     for p in parts:
         p.props = mass_props(p.verts, p.faces, p.report.watertight, args.shell_thickness)
         if p.props.measure <= 0:
             raise SystemExit(f"error: {p.source.name} has no volume or area")
     unknown = set(fixed) - {p.name for p in parts}
     if unknown:
-        raise SystemExit(f"error: --part-mass names {sorted(unknown)} match no part ({[p.name for p in parts]})")
+        raise SystemExit(f"error: fixed masses name {sorted(unknown)}, which match no part ({[p.name for p in parts]})")
     free_parts = [p for p in parts if p.name not in fixed]
     for p in parts:
         if p.name in fixed:
             p.mass = fixed[p.name]
+    point_total = sum(pm.mass for pm in point_masses)
     if args.mass is not None:
-        left = args.mass - sum(fixed.values())
-        if left <= 0 and free_parts:
-            raise SystemExit("error: --part-mass values use up the whole --mass")
+        left = args.mass - sum(fixed.values()) - point_total
+        if free_parts and left <= 0:
+            raise SystemExit("error: fixed part masses and point masses use up the whole mass")
         total_measure = sum(p.props.measure for p in free_parts)
         for p in free_parts:
             p.mass = left * p.props.measure / total_measure
@@ -540,39 +398,119 @@ def convert(args) -> Path:
         for p in free_parts:
             p.mass = args.density * p.props.measure
 
-    # Origin of each body, in the (scaled, rotated) CAD frame.
-    def origin_of(group: list[Part]) -> np.ndarray:
+
+def place_origin(args, mode: str, parts: list[Part], vehicle: dict, frame: Frame,
+                 mesh_dir: Path) -> tuple[list[list[Part]], list[np.ndarray]]:
+    """Step 5: pick the body origin, move everything into the model frame, and write
+    the cleaned meshes there."""
+    point_masses = vehicle["point_masses"]
+
+    def origin_of(group: list[Part], with_points: bool) -> np.ndarray:
         if args.origin == "cad":
             return np.zeros(3)
         if args.origin == "com":
-            return combine([(p.mass, p.props.com, np.zeros((3, 3))) for p in group])[1]
+            items = [(p.mass, p.props.com, np.zeros((3, 3))) for p in group]
+            if with_points:
+                items += [(pm.mass, pm.pos, np.zeros((3, 3))) for pm in point_masses]
+            return combine(items)[1]
         pts = np.vstack([p.verts for p in group])
         lo, hi = pts.min(0), pts.max(0)
         c = (lo + hi) / 2
         return np.array([c[0], c[1], lo[2]]) if args.origin == "bottom" else c
 
     groups = [parts] if mode == "assembly" else [[p] for p in parts]
-    floor_lift = 0.0
-    bodies = []
-    for group in groups:
-        o = origin_of(group)
+    origins = [origin_of(g, mode == "assembly") for g in groups]
+    if mode == "assembly":
+        o = origins[0]
+        frame.origin = o
+        for r in vehicle["rotors"]:
+            r.hub = r.hub - o
+        for s_ in vehicle["surfaces"]:
+            s_.pivot = s_.pivot - o
+        for pm in point_masses:
+            pm.pos = pm.pos - o
+    for group, o in zip(groups, origins):
         for p in group:
             p.verts = p.verts - o
             p.props.com = p.props.com - o
             write_stl(mesh_dir / f"{p.name}.stl", p.verts, p.faces)
-            if args.collision == "coacd":
-                p.collision_meshes = run_coacd(p, args.coacd_threshold, mesh_dir, "")
+            if args.collision == "coacd" and p.owner == "root":
+                p.collision_meshes = run_coacd(p, args.coacd_threshold, mesh_dir)
                 log(f"  {p.name}: CoACD made {len(p.collision_meshes)} convex pieces")
-        mass, com, inertia = combine([(p.mass, p.props.com, p.props.unit_inertia * (p.mass / p.props.measure))
-                                      for p in group])
-        bottom = min(p.verts[:, 2].min() for p in group)
-        name = model_name if mode == "assembly" else group[0].name
-        pos = o if mode == "separate" else np.zeros(3)
-        geoms = [g for p in group for g in geom_lines(p, args, "      ")]
-        bodies.append((name, pos, mass, com, inertia, geoms, bottom))
-        floor_lift = max(floor_lift, -(pos[2] + bottom))
+    return groups, origins
 
-    # Model file: placed at --pos or the origin. Scene file: on the floor, dropped from 5 cm.
+
+def inertia_of(p: Part) -> np.ndarray:
+    return p.props.unit_inertia * (p.mass / p.props.measure)
+
+
+def moving_bodies(vehicle: dict) -> None:
+    """Step 6a: mass, centre of mass and inertia of every rotor and surface, and their
+    inertia about the spin axis or the hinge."""
+    rotor_model = vehicle["rotor_model"]
+    for r in vehicle["rotors"]:
+        if r.parts:
+            r.mass, r.com, r.inertia = combine([(p.mass, p.props.com, inertia_of(p)) for p in r.parts])
+        else:
+            if vehicle["diameter"] is None:
+                vehicle["diameter"] = 0.127
+                warn("rotor_model.diameter is not set; using 0.127 m (5 inch) for the prop discs")
+            diameter = vehicle["diameter"]
+            m, a = float(rotor_model["prop_mass"]), r.axis
+            # Disc of thickness d/20: a zero thickness sits exactly on MuJoCo's A + B >= C limit.
+            h = diameter / 20
+            ax, perp = m * diameter ** 2 / 8, m * diameter ** 2 / 16 + m * h * h / 12
+            r.mass, r.com = m, r.hub.copy()
+            r.inertia = perp * (np.eye(3) - np.outer(a, a)) + ax * np.outer(a, a)
+        r.axial_inertia = float(r.axis @ shift_inertia(r.mass, r.com, r.inertia, r.hub) @ r.axis)
+    for s_ in vehicle["surfaces"]:
+        s_.mass, s_.com, s_.inertia = combine([(p.mass, p.props.com, inertia_of(p)) for p in s_.parts])
+        s_.hinge_inertia = float(s_.axis @ shift_inertia(s_.mass, s_.com, s_.inertia, s_.pivot) @ s_.axis)
+
+
+def build_bodies(mode: str, groups, origins, point_masses: list[PointMass], root_name: str) -> list[dict]:
+    """Step 6b: the fixed body or bodies, with the parts that neither spin nor swing."""
+    bodies = []
+    for group, o in zip(groups, origins):
+        root_parts = [p for p in group if p.owner == "root"]
+        items = [(p.mass, p.props.com, inertia_of(p)) for p in root_parts]
+        if mode == "assembly":
+            items += [(pm.mass, pm.pos, pm.inertia()) for pm in point_masses]
+        mass, com, inertia = body_mass_props(items)
+        if mass <= 0:
+            raise SystemExit("error: the root body has no mass: every part is a rotor or a surface")
+        bottom = min(p.verts[:, 2].min() for p in group)
+        name = root_name if mode == "assembly" else group[0].name
+        pos = o if mode == "separate" else np.zeros(3)
+        bodies.append(dict(name=name, pos=pos, mass=mass, com=com, inertia=inertia, parts=root_parts, bottom=bottom))
+    return bodies
+
+
+def imu_and_cameras(spec: dict, frame: Frame, bodies: list[dict], mode: str):
+    """Step 6c: IMU site (default at the centre of mass) and cameras in the model frame."""
+    imu = frame.point(spec["imu"]["pos"]) if "imu" in spec else (bodies[0]["com"] if mode == "assembly" else None)
+    cameras = []
+    for i, c in enumerate(spec.get("camera", []), start=1):
+        look, up = frame.direction(c.get("look", [1, 0, 0])), frame.direction(c.get("up", [0, 0, 1]))
+        right = unit(np.cross(look, up))
+        up = np.cross(right, look)
+        t = np.radians(c.get("uptilt", 0.0))
+        look, up = np.cos(t) * look + np.sin(t) * up, np.cos(t) * up - np.sin(t) * look
+        right = unit(np.cross(look, up))
+        cameras.append(dict(name=sanitize(c.get("name", f"camera_{i}"), set()), pos=frame.point(c["pos"]),
+                            xyaxes=np.concatenate([right, np.cross(right, look)]), fovy=c.get("fovy", 90)))
+    return imu, cameras
+
+
+def write_outputs(args, out: Path, model_name: str, parts, bodies, vehicle: dict, mode: str) -> Path:
+    """Steps 7 to 10: the model file, and the scene with a floor where the model rests
+    on it (a free body starts 5 cm up)."""
+    diameter = vehicle["diameter"]
+    floor_lift = max(-(b["pos"][2] + b["bottom"]) for b in bodies)
+    for r in vehicle["rotors"]:
+        if diameter:
+            floor_lift = max(floor_lift, -(r.hub[2] - diameter / 2 * np.linalg.norm(np.cross(r.axis, [0, 0, 1]))))
+
     def render(scene: bool) -> str:
         if args.pos is not None:
             shift = np.asarray(args.pos)
@@ -580,8 +518,7 @@ def convert(args) -> Path:
             shift = np.array([0, 0, floor_lift + (0.05 if args.joint == "free" else 0.0)])
         else:
             shift = np.zeros(3)
-        blocks = [body_lines(n, pos + shift, m, c, i, g, args, model_name) for n, pos, m, c, i, g, _ in bodies]
-        return build_xml(model_name, parts, args, "meshes", blocks, scene)
+        return build_xml(model_name, parts, args, bodies, vehicle, shift, scene, mode)
 
     model_path = out / f"{model_name}.xml"
     model_path.write_text(render(False))
@@ -589,43 +526,60 @@ def convert(args) -> Path:
     if not args.no_scene:
         (out / "scene.xml").write_text(render(True))
         log(f"Wrote {out / 'scene.xml'}")
+    return model_path
 
-    total = sum(p.mass for p in parts)
+
+def print_summary(mode: str, parts: list[Part], bodies: list[dict], vehicle: dict) -> None:
+    point_masses = vehicle["point_masses"]
+    total = sum(p.mass for p in parts) + sum(pm.mass for pm in point_masses)
     log(f"Mode {mode}, {len(parts)} part(s), {len(bodies)} body(ies), total mass {total:.6g} kg")
     for p in parts:
         lo, hi = p.verts.min(0), p.verts.max(0)
         kind = "volume" if p.report.watertight else "shell"
-        log(f"  {p.name:24s} {p.mass:10.6g} kg  size {fmt((hi - lo) * 1000)} mm  ({kind})")
+        owner = "" if p.owner == "root" else f"  -> {p.owner}"
+        log(f"  {p.name:24s} {p.mass:10.6g} kg  size {fmt((hi - lo) * 1000)} mm  ({kind}){owner}")
+    for pm in point_masses:
+        log(f"  {pm.name:24s} {pm.mass:10.6g} kg  point mass at {fmt(pm.pos * 1000)} mm")
+    for r in vehicle["rotors"]:
+        log(f"  rotor {r.index}: hub {fmt(r.hub * 1000)} mm, axis {fmt(r.axis)}, {'ccw' if r.spin > 0 else 'cw'}, "
+            f"spinning mass {r.mass:.4g} kg, axial inertia {r.axial_inertia:.4g} kg m^2")
+    for s_ in vehicle["surfaces"]:
+        log(f"  surface {s_.name}: pivot {fmt(s_.pivot * 1000)} mm, axis {fmt(s_.axis)}, mass {s_.mass:.4g} kg, "
+            f"servo {s_.servo_index}")
 
-    if not args.no_check:
-        check(model_path, out / "scene.xml" if not args.no_scene else None, bodies, args)
+
+def convert(args) -> Path:
+    """Run every step. Each step is one function above, in this order."""
+    if args.init_spec:
+        return write_template(args.init_spec, args.out)
+
+    # Step 0: options from the command line, then the spec, then the defaults
+    spec = load_spec(args.spec)
+    resolve(args, spec)
+    files = collect_inputs(args.inputs, args.recursive)
+    out = Path(args.out)
+    mesh_dir = out / "meshes"
+    mesh_dir.mkdir(parents=True, exist_ok=True)
+    mode = args.mode if args.mode != "auto" else "assembly"
+    if spec and mode == "separate":
+        raise SystemExit("error: a vehicle spec builds one vehicle; it cannot be used with --mode separate")
+    model_name, root_name = model_names(args, spec, files)
+
+    parts, frame = load_parts(args, files)                                    # steps 1 and 2
+    vehicle = apply_spec(spec, parts, frame)                                  # step 3
+    assign_masses(args, spec, parts, vehicle["point_masses"])                 # step 4
+    groups, origins = place_origin(args, mode, parts, vehicle, frame, mesh_dir)  # step 5
+    moving_bodies(vehicle)                                                    # step 6
+    bodies = build_bodies(mode, groups, origins, vehicle["point_masses"], root_name)
+    vehicle["root"] = root_name
+    vehicle["imu"], vehicle["cameras"] = imu_and_cameras(spec, frame, bodies, mode)
+    check_vehicle(vehicle)
+
+    model_path = write_outputs(args, out, model_name, parts, bodies, vehicle, mode)  # steps 7 to 10
+    print_summary(mode, parts, bodies, vehicle)
+    if not args.no_check:                                                     # step 11
+        check(model_path, out / "scene.xml" if not args.no_scene else None, bodies, vehicle, args)
     return model_path
-
-
-def check(model_path: Path, scene_path: Path | None, bodies, args) -> None:
-    import mujoco
-
-    model = mujoco.MjModel.from_xml_path(str(model_path))
-    log(f"Check: {model_path.name} loads ({model.nbody - 1} body, {model.ngeom} geoms, {model.nmesh} meshes)")
-    for name, _, mass, _, inertia, _, _ in bodies:
-        bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, name)
-        eig = np.sort(np.linalg.eigvalsh(inertia))
-        log(f"  {name}: mass {model.body_mass[bid]:.6g} kg, principal inertia {fmt(model.body_inertia[bid])} kg m^2")
-        if eig[0] + eig[1] < eig[2] * (1 - 1e-6):
-            warn(f"{name}: inertia breaks the triangle inequality; MuJoCo may reject or rebalance it")
-    if scene_path is None or args.joint != "free":
-        return
-    scene = mujoco.MjModel.from_xml_path(str(scene_path))
-    data = mujoco.MjData(scene)
-    for _ in range(int(2.0 / scene.opt.timestep)):
-        mujoco.mj_step(scene, data)
-    if not np.all(np.isfinite(data.qpos)):
-        warn("drop test diverged (NaN state); try --collision box or a larger mass")
-        return
-    speed = float(np.abs(data.qvel).max())
-    z = data.qpos[2::7] if len(data.qpos) % 7 == 0 else data.qpos[2:3]
-    state = "settled" if speed < 0.05 else f"still moving (max |qvel| {speed:.3g})"
-    log(f"Check: drop test in scene.xml for 2 s: {state}, body heights {fmt(z)} m")
 
 
 def main(argv=None) -> None:
